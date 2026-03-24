@@ -1,0 +1,356 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Compliance Checker</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-gray-50 min-h-screen">
+    <div class="max-w-6xl mx-auto px-4 py-8">
+
+        <!-- Header -->
+        <div class="mb-8 flex justify-between items-end">
+            <div>
+                <h1 class="text-3xl font-bold text-gray-900 mb-1">Compliance Checker</h1>
+                <p class="text-gray-600">Check any webpage against any compliance policy — results stream in real time</p>
+            </div>
+            <div id="sseStatus" class="flex items-center gap-2 text-sm text-gray-500">
+                <span id="sseDot" class="w-2 h-2 rounded-full bg-gray-400"></span>
+                <span id="sseLabel">Connecting...</span>
+            </div>
+        </div>
+
+        <!-- Form -->
+        <div class="bg-white rounded-xl shadow-sm p-6 mb-8">
+            <form id="submitForm" class="space-y-4">
+                <div class="grid md:grid-cols-2 gap-4">
+                    <div>
+                        <label class="block text-sm font-medium text-gray-700 mb-1">Policy URL</label>
+                        <input type="url" id="policy_url"
+                            value="https://stripe.com/docs/treasury/marketing-treasury"
+                            class="w-full px-4 py-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
+                            required>
+                    </div>
+                    <div>
+                        <label class="block text-sm font-medium text-gray-700 mb-1">Target URL</label>
+                        <input type="url" id="target_url"
+                            value="https://mercury.com"
+                            class="w-full px-4 py-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
+                            required>
+                    </div>
+                </div>
+                <div class="flex justify-end">
+                    <button type="submit" id="submitBtn"
+                        class="px-6 py-3 bg-blue-600 hover:bg-blue-700 text-white font-medium rounded-lg transition-colors">
+                        Check Compliance
+                    </button>
+                </div>
+            </form>
+        </div>
+
+        <!-- Jobs -->
+        <div>
+            <h2 class="text-xl font-semibold text-gray-900 mb-4">Jobs</h2>
+            <div id="jobsContainer" class="space-y-6">
+                <div id="emptyMsg" class="text-gray-400 text-center py-12">
+                    No jobs yet — submit a check above.
+                </div>
+            </div>
+        </div>
+    </div>
+
+<script>
+// ── State ───────────────────────────────────────────────────────────────────
+const trackedJobs = new Set();   // job IDs we care about
+
+// ── DOM refs ────────────────────────────────────────────────────────────────
+const form         = document.getElementById('submitForm');
+const jobsBox      = document.getElementById('jobsContainer');
+const emptyMsg     = document.getElementById('emptyMsg');
+const submitBtn    = document.getElementById('submitBtn');
+const sseDot       = document.getElementById('sseDot');
+const sseLabel     = document.getElementById('sseLabel');
+
+// ── SSE Connection ──────────────────────────────────────────────────────────
+let eventSource = null;
+
+function connectSSE() {
+    if (eventSource) {
+        eventSource.close();
+    }
+
+    eventSource = new EventSource("/events");
+
+    eventSource.addEventListener("connected", (e) => {
+        console.log("[SSE] Connected:", JSON.parse(e.data));
+        sseDot.className = "w-2 h-2 rounded-full bg-green-500";
+        sseLabel.textContent = "Live";
+
+        // Catch up on any active jobs we might have missed during reconnect
+        catchUpActiveJobs();
+    });
+
+    eventSource.addEventListener("job_update", (e) => {
+        const data = JSON.parse(e.data);
+
+        // Only process events for jobs WE submitted
+        if (!trackedJobs.has(data.job_id)) return;
+
+        console.log(`[SSE] Job ${data.job_id.substring(0,8)}... → ${data.status}`);
+        updateCard(data.job_id, data);
+
+        // Stop tracking finished jobs
+        if (data.status === "completed" || data.status === "failed") {
+            trackedJobs.delete(data.job_id);
+        }
+    });
+
+    eventSource.onerror = () => {
+        sseDot.className = "w-2 h-2 rounded-full bg-red-500 animate-pulse";
+        sseLabel.textContent = "Reconnecting...";
+        // EventSource auto-reconnects — no manual logic needed
+    };
+}
+
+async function catchUpActiveJobs() {
+    // On reconnect, fetch current state of any jobs still in progress
+    for (const jobId of trackedJobs) {
+        try {
+            const resp = await fetch(`/check/${jobId}`);
+            if (resp.ok) {
+                const data = await resp.json();
+                updateCard(jobId, data);
+                if (data.status === "completed" || data.status === "failed") {
+                    trackedJobs.delete(jobId);
+                }
+            }
+        } catch (err) {
+            console.warn(`Catch-up failed for ${jobId}:`, err);
+        }
+    }
+}
+
+// Connect on page load
+connectSSE();
+
+
+// ── Form Submit ─────────────────────────────────────────────────────────────
+form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+
+    const policyUrl = document.getElementById('policy_url').value.trim();
+    const targetUrl = document.getElementById('target_url').value.trim();
+
+    submitBtn.disabled = true;
+    submitBtn.textContent = "Submitting...";
+
+    try {
+        const resp = await fetch("/check", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ policy_url: policyUrl, target_url: targetUrl }),
+        });
+
+        if (!resp.ok) throw new Error(`Server ${resp.status}: ${await resp.text()}`);
+
+        const data = await resp.json();
+        const jobId = data.job_id;
+
+        // Track this job for SSE events
+        trackedJobs.add(jobId);
+
+        // Create card immediately
+        createCard(jobId, policyUrl, targetUrl);
+
+    } catch (err) {
+        alert("Submit failed: " + err.message);
+    } finally {
+        submitBtn.disabled = false;
+        submitBtn.textContent = "Check Compliance";
+    }
+});
+
+
+// ── Card Creation ───────────────────────────────────────────────────────────
+function createCard(jobId, policyUrl, targetUrl) {
+    emptyMsg.classList.add('hidden');
+
+    const card = document.createElement('div');
+    card.id = `job-${jobId}`;
+    card.className = "bg-white rounded-xl shadow-sm overflow-hidden transition-all";
+
+    card.innerHTML = `
+        <div class="p-5 border-b border-gray-100">
+            <div class="flex justify-between items-start">
+                <div>
+                    <div class="flex items-center gap-3 mb-2">
+                        <span class="status-badge px-3 py-1 rounded-full text-xs font-medium bg-gray-100 text-gray-700 animate-pulse">
+                            queued
+                        </span>
+                        <span class="text-xs text-gray-400 font-mono">${jobId.substring(0,12)}</span>
+                    </div>
+                    <div class="text-sm text-gray-500 space-y-0.5">
+                        <div><b>Policy:</b> <a href="${esc(policyUrl)}" target="_blank" class="text-blue-600 hover:underline">${trunc(policyUrl)}</a></div>
+                        <div><b>Target:</b> <a href="${esc(targetUrl)}" target="_blank" class="text-blue-600 hover:underline">${trunc(targetUrl)}</a></div>
+                    </div>
+                </div>
+                <button onclick="dismissCard('${jobId}')" class="text-gray-300 hover:text-gray-500 text-lg px-1" title="Dismiss">✕</button>
+            </div>
+        </div>
+        <div class="card-body p-5">
+            <div class="flex items-center justify-center py-8 text-gray-400 gap-3">
+                <div class="spinner"></div>
+                <span>Waiting for worker...</span>
+            </div>
+        </div>
+    `;
+
+    jobsBox.insertBefore(card, jobsBox.firstChild);
+}
+
+
+// ── Card Update (called by SSE) ─────────────────────────────────────────────
+function updateCard(jobId, data) {
+    const card = document.getElementById(`job-${jobId}`);
+    if (!card) return;
+
+    const badge = card.querySelector('.status-badge');
+    const body  = card.querySelector('.card-body');
+    const label = data.status.replaceAll("_", " ");
+
+    // Update badge
+    badge.textContent = label;
+    badge.className = `status-badge px-3 py-1 rounded-full text-xs font-medium ${statusColor(data.status)}`;
+
+    if (data.status === "completed") {
+        renderResult(body, data.result || data);
+    } else if (data.status === "failed") {
+        body.innerHTML = `
+            <div class="bg-red-50 border border-red-200 rounded-lg p-4">
+                <div class="font-semibold text-red-800 mb-1">Failed</div>
+                <div class="text-sm text-red-700">${esc(data.error || 'Unknown error')}</div>
+            </div>`;
+    } else {
+        body.innerHTML = `
+            <div class="flex items-center justify-center py-8 text-gray-400 gap-3">
+                <div class="spinner"></div>
+                <span>${label}...</span>
+            </div>`;
+    }
+}
+
+
+// ── Render Completed Result ─────────────────────────────────────────────────
+function renderResult(container, r) {
+    const findings = r.findings || [];
+    const total    = r.total_findings ?? findings.length;
+    const verified = r.verified_findings ?? 0;
+    const scraped  = r.target_content_length ?? 0;
+    const ok       = r.scraping_successful !== false;
+
+    let fHtml = '';
+    for (const f of findings) {
+        const sev = (f.severity || 'medium').toLowerCase();
+        fHtml += `
+            <div class="border border-gray-200 rounded-lg p-4">
+                <div class="flex items-center gap-2 mb-2 flex-wrap">
+                    <span class="px-2 py-0.5 rounded text-xs font-bold
+                        ${sev === 'high' ? 'bg-red-100 text-red-700' : ''}
+                        ${sev === 'medium' ? 'bg-orange-100 text-orange-700' : ''}
+                        ${sev === 'low' ? 'bg-yellow-100 text-yellow-700' : ''}
+                    ">${sev.toUpperCase()}</span>
+                    <span class="font-medium text-gray-900 text-sm">${esc(f.rule_violated || '')}</span>
+                    ${f.verified === false ? '<span class="text-xs text-orange-500">⚠ unverified</span>' : ''}
+                </div>
+                <blockquote class="bg-gray-50 border-l-4 border-gray-300 rounded px-3 py-2 text-sm font-mono text-gray-800 mb-2">
+                    "${esc(f.text_snippet || '')}"
+                </blockquote>
+                <p class="text-sm text-gray-600 mb-1"><b>Why:</b> ${esc(f.explanation || '')}</p>
+                <p class="text-sm text-green-700"><b>Fix:</b> ${esc(f.suggestion || '')}</p>
+            </div>`;
+    }
+
+    container.innerHTML = `
+        <div class="space-y-4">
+            <div class="bg-blue-50 border border-blue-200 rounded-lg p-4">
+                <div class="font-medium text-blue-900 mb-1">Summary</div>
+                <div class="text-sm text-blue-800">${esc(r.summary || '')}</div>
+            </div>
+
+            <div class="grid grid-cols-4 gap-3 text-center">
+                <div class="bg-gray-50 rounded-lg p-3">
+                    <div class="text-2xl font-bold">${total}</div>
+                    <div class="text-xs text-gray-500">Total</div>
+                </div>
+                <div class="bg-gray-50 rounded-lg p-3">
+                    <div class="text-2xl font-bold text-green-700">${verified}</div>
+                    <div class="text-xs text-gray-500">Verified</div>
+                </div>
+                <div class="bg-gray-50 rounded-lg p-3">
+                    <div class="text-2xl font-bold text-gray-700">${scraped.toLocaleString()}</div>
+                    <div class="text-xs text-gray-500">Chars</div>
+                </div>
+                <div class="bg-gray-50 rounded-lg p-3">
+                    <div class="text-2xl font-bold ${ok ? 'text-green-600' : 'text-red-600'}">${ok ? '✓' : '✗'}</div>
+                    <div class="text-xs text-gray-500">Scraped</div>
+                </div>
+            </div>
+
+            ${findings.length > 0 ? `
+                <div>
+                    <h3 class="font-medium text-gray-900 mb-3">Findings (${findings.length})</h3>
+                    <div class="space-y-3">${fHtml}</div>
+                </div>
+            ` : `
+                <div class="bg-green-50 border border-green-200 rounded-lg p-4 text-center text-green-800">
+                    ✅ No compliance violations found
+                </div>
+            `}
+        </div>`;
+}
+
+
+// ── Helpers ─────────────────────────────────────────────────────────────────
+function dismissCard(jobId) {
+    trackedJobs.delete(jobId);
+    const card = document.getElementById(`job-${jobId}`);
+    if (card) card.remove();
+    if (!jobsBox.querySelector('[id^="job-"]')) emptyMsg.classList.remove('hidden');
+}
+
+function statusColor(s) {
+    return {
+        queued:           "bg-gray-100 text-gray-700 animate-pulse",
+        scraping_policy:  "bg-amber-100 text-amber-800 animate-pulse",
+        scraping_target:  "bg-amber-100 text-amber-800 animate-pulse",
+        analyzing:        "bg-purple-100 text-purple-800 animate-pulse",
+        completed:        "bg-green-100 text-green-800",
+        failed:           "bg-red-100 text-red-800",
+    }[s] || "bg-gray-100 text-gray-700";
+}
+
+function trunc(url) {
+    try { const u = new URL(url); return u.hostname + (u.pathname.length > 30 ? u.pathname.substring(0,30)+'…' : u.pathname); }
+    catch { return url.substring(0,50); }
+}
+
+function esc(s) {
+    const d = document.createElement('div');
+    d.textContent = s;
+    return d.innerHTML;
+}
+</script>
+
+<style>
+    .spinner {
+        width: 20px; height: 20px;
+        border: 2px solid #e5e7eb;
+        border-top-color: #6366f1;
+        border-radius: 50%;
+        animation: spin 0.8s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+</style>
+</body>
+</html>
