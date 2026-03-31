@@ -207,5 +207,5 @@ _queue_instance: Optional[JobQueue] = None
 def get_queue() -> JobQueue:
     global _queue_instance
     if _queue_instance is None:
-        _queue_instance = JobQueue(num_workers=4)
+        _queue_instance = JobQueue(num_workers=2)
     return _queue_instance

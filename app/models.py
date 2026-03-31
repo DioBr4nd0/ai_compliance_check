@@ -68,5 +68,5 @@ class JobAccepted(BaseModel):
 
 class HealthResponse(BaseModel):
     status: str
-    redis: str
+    queue: str
     ollama: str
